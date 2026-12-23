@@ -1186,6 +1186,173 @@
     );
 
     QUnit.test(
+      'template scrub does not leave orphaned end tags behind',
+      (assert) => {
+        // A regex over serialized markup used to cut away start tags, the
+        // orphaned end tags then vanished on reparse and {{...}} formed.
+        const clean = DOMPurify.sanitize(
+          "<b><i>}<x></x>}{</i>{constructor.constructor('alert(1)')()}</b>}",
+          { SAFE_FOR_TEMPLATES: true }
+        );
+        const div = document.createElement('div');
+        div.innerHTML = clean;
+        const hits = [];
+        const visit = (node) => {
+          if (node.nodeType === 3 && /\{\{|\}\}/.test(node.data)) {
+            hits.push(node.data);
+          }
+
+          for (const child of node.childNodes) {
+            visit(child);
+          }
+        };
+
+        visit(div);
+        assert.deepEqual(hits, []);
+      }
+    );
+
+    QUnit.test('template scrub does not cut through markup', (assert) => {
+      assert.equal(
+        DOMPurify.sanitize(
+          '<form action="https://example.com/"><input name=q>{<x></x>{</form><p>after</p>',
+          { SAFE_FOR_TEMPLATES: true }
+        ),
+        '<form action="https://example.com/"><input name="q"> </form><p>after</p>'
+      );
+      assert.equal(
+        DOMPurify.sanitize('<p>Hello <b>world</b> {single} brace</p>', {
+          SAFE_FOR_TEMPLATES: true,
+        }),
+        '<p>Hello <b>world</b> {single} brace</p>'
+      );
+    });
+
+    QUnit.test(
+      'template scrub covers markers split across a nested form',
+      (assert) => {
+        // A reparse drops the inner <form> tag and joins the text around it
+        const dirty = '<form><div>{</form><form>{x}</form>}';
+        const reparsedText = (html) => {
+          const div = document.createElement('div');
+          div.innerHTML = html;
+          return div.textContent;
+        };
+
+        const clean = DOMPurify.sanitize(dirty, { SAFE_FOR_TEMPLATES: true });
+        assert.notOk(/{{|}}/.test(reparsedText(clean)));
+
+        const dom = DOMPurify.sanitize(dirty, {
+          SAFE_FOR_TEMPLATES: true,
+          RETURN_DOM: true,
+        });
+        assert.notOk(/{{|}}/.test(reparsedText(dom.innerHTML)));
+
+        const root = document.createElement('div');
+        root.innerHTML = dirty;
+        DOMPurify.sanitize(root, { SAFE_FOR_TEMPLATES: true, IN_PLACE: true });
+        assert.notOk(/{{|}}/.test(reparsedText(root.innerHTML)));
+      }
+    );
+
+    QUnit.test(
+      'template scrub covers text a reparse moves out of a table',
+      (assert) => {
+        // Text directly inside a table is foster-parented on reparse
+        const root = document.createElement('div');
+        const table = root.appendChild(document.createElement('table'));
+        const tbody = document.createElement('tbody');
+        const row = (text) => {
+          const tr = document.createElement('tr');
+          tr.appendChild(document.createElement('td')).textContent = text;
+          return tr;
+        };
+
+        table.appendChild(document.createTextNode('{'));
+        table.appendChild(tbody);
+        tbody.appendChild(row('q'));
+        tbody.appendChild(document.createTextNode('{x}'));
+        tbody.appendChild(row('r'));
+        tbody.appendChild(document.createTextNode('}'));
+
+        const clean = DOMPurify.sanitize(root, { SAFE_FOR_TEMPLATES: true });
+        const div = document.createElement('div');
+        div.innerHTML = clean;
+        assert.notOk(/{{|}}/.test(div.textContent));
+        assert.ok(/q/.test(div.textContent) && /r/.test(div.textContent));
+      }
+    );
+
+    QUnit.test('template scrub leaves a well-formed table alone', (assert) => {
+      const dirty =
+        '<table><caption>{c}</caption><tbody><tr><td>{</td><td>{x}</td></tr></tbody></table>';
+      assert.equal(
+        DOMPurify.sanitize(dirty, { SAFE_FOR_TEMPLATES: true }),
+        '<table><caption>{c}</caption><tbody><tr><td> </td><td>{x}</td></tr></tbody></table>'
+      );
+    });
+
+    QUnit.test(
+      'template scrub covers markers split across kept elements',
+      (assert) => {
+        const config = { SAFE_FOR_TEMPLATES: true };
+        assert.equal(
+          DOMPurify.sanitize('<b>{</b><i>{x}</i><b>}</b>', config),
+          '<b> </b><i> </i><b>}</b>'
+        );
+        assert.equal(
+          DOMPurify.sanitize('<b>$</b><i>{x}</i>', config),
+          '<b> </b><i>{x}</i>'
+        );
+        assert.equal(
+          DOMPurify.sanitize('<b>&lt;</b><i>% x %</i><b>&gt;</b>', config),
+          '<b> </b><i> </i><b>&gt;</b>'
+        );
+        // No marker across the boundary, nothing changes
+        assert.equal(
+          DOMPurify.sanitize('<b>{</b> <i>{x}</i> <b>}</b>', config),
+          '<b>{</b> <i>{x}</i> <b>}</b>'
+        );
+      }
+    );
+
+    QUnit.test(
+      'SAFE_FOR_TEMPLATES: NUL in DOM-built text cannot split a marker',
+      (assert) => {
+        const root = document.createElement('div');
+        root.appendChild(document.createTextNode('{\u0000{1+1}\u0000}'));
+
+        const clean = DOMPurify.sanitize(root, { SAFE_FOR_TEMPLATES: true });
+        const reparsed = document.createElement('div');
+        reparsed.innerHTML = clean;
+        assert.notOk(
+          /{{|}}/.test(reparsed.textContent),
+          `no expression after a reparse - got: ${JSON.stringify(clean)}`
+        );
+      }
+    );
+
+    QUnit.test(
+      'NUL is dropped from text in SAFE_FOR_TEMPLATES mode only',
+      (assert) => {
+        const build = () => {
+          const root = document.createElement('div');
+          root.appendChild(document.createTextNode('a\u0000b'));
+          return root;
+        };
+
+        const scrubbed = DOMPurify.sanitize(build(), {
+          SAFE_FOR_TEMPLATES: true,
+          RETURN_DOM: true,
+        });
+        assert.strictEqual(scrubbed.textContent, 'ab', 'dropped');
+
+        const plain = DOMPurify.sanitize(build(), { RETURN_DOM: true });
+        assert.strictEqual(plain.textContent, 'a\u0000b', 'untouched');
+      }
+    );
+
+    QUnit.test(
       'throws instead of returning a force-removed rawtext root (mXSS reparse)',
       (assert) => {
         // A <style> passed as the IN_PLACE root whose text content already
